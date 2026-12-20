@@ -6,7 +6,8 @@ import Header from "./components/header";
 import Sidebar from "./components/sidebar";
 import SalesReportSection from "./components/SalesReportSection";
 import { useAuth } from "./context/AuthContext";
-import { deleteInvoicesByIds, listInvoicesLegacy } from "./api/invoicesApi";
+import { deleteInvoicesByIds, listInvoicesLegacy, setPraInvoiceNumber } from "./api/invoicesApi";
+import { supabase } from "./supabaseClient";
 import {
   Table,
   TableBody,
@@ -89,6 +90,9 @@ function Invoice() {
   const [sortConfig, setSortConfig] = useState({ key: null, direction: 'asc' });
   const [gstIncluded, setGstIncluded] = useState(false);
   const [praLinked, setPraLinked] = useState(false);
+  const [praSettings, setPraSettings] = useState({});
+  const [submittingId, setSubmittingId] = useState(null);
+  const [bulkProgress, setBulkProgress] = useState(null);
   // Multi-select for bulk delete
   const [selectedIds, setSelectedIds] = useState([]);
   // Column sort for the invoices table (default: USIN/Invoice No desc)
@@ -142,10 +146,101 @@ function Invoice() {
           const v = settings.pra_linked;
           setPraLinked(v === "1" || v === 1 || v === true);
         }
+        setPraSettings({ posid: settings.pra_posid, apiType: settings.pra_api_type, gst: parseFloat(settings.gst_percentage || 0) });
       }
     };
     loadSettings();
   }, [authLoading, employee?.business_id, fromDate, toDate]);
+
+  // TEMP: submit one saved-but-unsubmitted invoice to PRA
+  const handleSubmitToPRA = async (inv, quiet = false) => {
+    if (submittingId && !quiet) return;
+    setSubmittingId(inv.id);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      if (!accessToken) throw new Error("Not authenticated");
+      const isCredit = Number(inv.InvoiceType) === 3;
+      const typeCode = isCredit ? 3 : 1;
+      const payload = {
+        InvoiceNumber: "",
+        POSID: parseInt(praSettings.posid),
+        USIN: inv.USIN,
+        RefUSIN: isCredit ? inv.USIN : null,
+        DateTime: inv.DateTime,
+        BuyerName: inv.BuyerName || "Walk-in Customer",
+        BuyerPNTN: inv.BuyerPNTN || "",
+        BuyerCNIC: inv.BuyerCNIC || "",
+        BuyerPhoneNumber: inv.BuyerPhoneNumber || "",
+        TotalSaleValue: Number(inv.TotalSaleValue),
+        TotalTaxCharged: Number(inv.TotalTaxCharged),
+        Discount: Number(inv.Discount) || 0,
+        FurtherTax: Number(inv.FurtherTax) || 0,
+        TotalBillAmount: Number(inv.TotalBillAmount),
+        TotalQuantity: Number(inv.TotalQuantity),
+        PaymentMode: Number(inv.PaymentMode) === 6 ? 1 : Number(inv.PaymentMode) || 1,
+        InvoiceType: typeCode,
+        Items: (inv.Items || []).map((it) => ({
+          ItemCode: it.ItemCode,
+          ItemName: it.ItemName,
+          PCTCode: "01011000",
+          Quantity: it.Quantity,
+          TaxRate: it.TaxRate,
+          SaleValue: it.SaleValue,
+          Discount: 0.0,
+          FurtherTax: 0.0,
+          TaxCharged: it.TaxCharged,
+          TotalAmount: it.TotalAmount,
+          InvoiceType: typeCode,
+          RefUSIN: isCredit ? inv.USIN : null,
+        })),
+      };
+      const res = await fetch("/api/pra/post-invoice", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+          "X-Business-Id": employee.business_id,
+        },
+        body: JSON.stringify({ invoiceData: payload, environment: praSettings.apiType }),
+      });
+      const result = await res.json();
+      if (result.Code !== "100") {
+        throw new Error(result.Response || result.error || "Unknown PRA error");
+      }
+      await setPraInvoiceNumber({
+        businessId: employee.business_id,
+        invoiceId: inv.id,
+        praInvoiceNumber: result.InvoiceNumber,
+      });
+      const apply = (list) => list.map((x) => x.id === inv.id ? { ...x, InvoiceNumber: result.InvoiceNumber, PraSubmitted: true } : x);
+      setInvoices(apply);
+      setFilteredInvoices(apply);
+      if (!quiet) toast.success(`Submitted. PRA #: ${result.InvoiceNumber}`);
+      return true;
+    } catch (err) {
+      toast.error(`PRA submit failed${quiet ? " for " + inv.USIN : ""}: ` + err.message);
+      return false;
+    } finally {
+      setSubmittingId(null);
+    }
+  };
+
+  const handleSubmitAllPending = async () => {
+    const pending = visibleInvoices.filter((i) => !i.PraSubmitted);
+    if (pending.length === 0) return toast.info("Nothing left to submit.");
+    if (!window.confirm(`Submit ${pending.length} invoice(s) to PRA? This cannot be undone.`)) return;
+    setBulkProgress({ done: 0, total: pending.length });
+    let ok = 0;
+    for (const inv of pending) {
+      const success = await handleSubmitToPRA(inv, true);
+      if (!success) break; // stop on first failure
+      ok++;
+      setBulkProgress({ done: ok, total: pending.length });
+    }
+    setBulkProgress(null);
+    toast.info(`Submitted ${ok} of ${pending.length}.`);
+  };
 
   const handleRowClick = (invoice) => {
     setSelectedInvoiceId(invoice.id);
@@ -633,6 +728,15 @@ function Invoice() {
                     🖨️ Print Receipt
                   </button>
                 )}
+                {praLinked && !loadingInvoices && visibleInvoices.some((i) => !i.PraSubmitted) && (
+                  <button
+                    disabled={!!bulkProgress || !!submittingId}
+                    style={{ padding: "8px 16px", backgroundColor: "#2e7d32", color: "white", border: "none", borderRadius: "4px", cursor: "pointer", fontSize: "14px", fontWeight: "500" }}
+                    onClick={handleSubmitAllPending}
+                  >
+                    {bulkProgress ? `Submitting ${bulkProgress.done}/${bulkProgress.total}...` : `Submit all remaining (${visibleInvoices.filter((i) => !i.PraSubmitted).length})`}
+                  </button>
+                )}
                 {!praLinked && selectedIds.length > 0 && (
                   <button
                     style={{ padding: "8px 16px", backgroundColor: "#d32f2f", color: "white", border: "none", borderRadius: "4px", cursor: "pointer", fontSize: "14px", fontWeight: "500" }}
@@ -669,6 +773,11 @@ function Invoice() {
                           </Tooltip>
                         </TableCell>
                       )}
+                      {praLinked && (
+                        <TableCell sx={{ border: "1px solid #ccc", backgroundColor: "#f5f5f5", padding: "0 4px", width: "70px", fontSize: "12px", fontWeight: 600 }}>
+                          Submit
+                        </TableCell>
+                      )}
                       {renderTableHeader()}
                     </TableRow>
                   )}
@@ -683,6 +792,7 @@ function Invoice() {
                             <Skeleton variant="rectangular" width={18} height={18} />
                           </TableCell>
                         )}
+                        {praLinked && <TableCell sx={{ border: "1px solid #ddd" }} />}
                         {getColumns().map((col) => (
                           <TableCell key={col.key} sx={{ border: "1px solid #ddd", padding: "4px 8px" }}>
                             <Skeleton variant="text" width={col.key === "BuyerName" ? 120 : col.key === "DateTime" ? 130 : 70} height={14} />
@@ -714,6 +824,22 @@ function Invoice() {
                               checked={selectedIds.includes(inv.id)}
                               onChange={(e) => handleToggleSelect(e, inv.id)}
                             />
+                          </TableCell>
+                        )}
+                        {praLinked && (
+                          <TableCell
+                            sx={{ border: "1px solid #ddd", padding: "0 4px", width: "70px" }}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {!inv.PraSubmitted && (
+                              <button
+                                disabled={!!submittingId}
+                                onClick={() => handleSubmitToPRA(inv)}
+                                style={{ padding: "2px 8px", fontSize: "12px", backgroundColor: "#2e7d32", color: "white", border: "none", borderRadius: "3px", cursor: submittingId ? "not-allowed" : "pointer", opacity: submittingId && submittingId !== inv.id ? 0.5 : 1 }}
+                              >
+                                {submittingId === inv.id ? "..." : "Submit"}
+                              </button>
+                            )}
                           </TableCell>
                         )}
                         {renderTableRow(inv)}

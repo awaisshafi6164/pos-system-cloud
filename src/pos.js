@@ -393,6 +393,16 @@ const POS = ({ isHotelLayout = false }) => {
 
         setIsSaving(false); // 🔓 Re-enable after reset
 
+        // Keep the invoice's ORIGINAL date-time so UPDATE/SUBMIT never overwrites it with "now"
+        const loadedDt = data.invoice.DateTime;
+        if (loadedDt) {
+          const d = new Date(String(loadedDt).replace(" ", "T") + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(loadedDt)) ? "" : "Z"));
+          if (!Number.isNaN(d.getTime())) {
+            const p2 = (n) => String(n).padStart(2, "0");
+            setCurrentDateTime(`${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}T${p2(d.getHours())}:${p2(d.getMinutes())}`);
+          }
+        }
+
         // Track credit record loaded state for hotel SUBMIT button
         setIsCreditRecordLoaded(true);
         setIsSaved(false);       // ✅ Invoice loaded but NOT yet updated — show UPDATE button

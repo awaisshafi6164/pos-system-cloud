@@ -17,6 +17,7 @@ const mapLegacyInvoiceRow = (row, itemRows) => ({
   id: row.id,
   business_id: row.business_id,
   InvoiceNumber: row.pra_invoice_number || row.usin,
+  PraSubmitted: !!row.pra_invoice_number && row.pra_invoice_number !== row.usin,
   USIN: row.usin,
   RefUSIN: row.ref_usin || null,
   DateTime: row.datetime ? new Date(row.datetime).toISOString().replace("T", " ").slice(0, 19) : null,
@@ -319,4 +320,14 @@ export const deleteInvoicesByIds = async ({ businessId, invoiceIds }) => {
 
   if (error) throw new Error(error.message);
   return { success: true };
+};
+
+export const setPraInvoiceNumber = async ({ businessId, invoiceId, praInvoiceNumber }) => {
+  if (!businessId) throw new Error("Missing businessId");
+  const { error } = await supabase
+    .from("invoices")
+    .update({ pra_invoice_number: praInvoiceNumber })
+    .eq("id", invoiceId)
+    .eq("business_id", businessId);
+  if (error) throw error;
 };
